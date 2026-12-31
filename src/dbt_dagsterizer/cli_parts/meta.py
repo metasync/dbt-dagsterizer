@@ -1,27 +1,27 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
+from typing import Any
 
 import click
 
 from ..cron import cron_expression_warnings, validate_cron_expression
 from ..dbt.manifest_prepare import (
-    load_manifest as load_dbt_manifest,
-)
-from ..dbt.manifest_prepare import (
-    manifest_path as dbt_manifest_path,
-)
-from ..dbt.manifest_prepare import (
     run_dbt_parse,
 )
 from ..orchestration_config import (
+    PYTHON_JOB_DEFAULT_GROUP,
     delete_group_job,
+    delete_python_job,
     delete_ssrs_report,
     derive_job_name_for_model,
     resolve_orchestration_path,
     set_group_job,
+    set_model_destinations,
+    set_python_job,
+    set_schedule_skip,
     set_ssrs_report,
+    validate_callable_path,
 )
 from ..orchestration_config import (
     index as index_orch,
@@ -59,7 +59,17 @@ from ..orchestration_config import (
 from ..orchestration_config import (
     set_timezone as orch_set_timezone,
 )
-from .common import orchestration_path, resolve_dir_arg, select_models, split_csv
+from ..resources import RESOURCE_KEYS
+from .common import (
+    dbt_profiles_dir,
+    default_dbt_target,
+    destination_routing_configured,
+    load_orchestration_manifest,
+    orchestration_path,
+    resolve_dir_arg,
+    select_models,
+    split_csv,
+)
 from .validation import (
     save_orchestration_with_validation,
     validate_orchestration,
@@ -69,8 +79,42 @@ from .validation import (
 _HOUR_UNSET = -9999
 
 
-def _default_dbt_target() -> str:
-    return os.getenv("DBT_TARGET") or os.getenv("LUBAN_DEFAULT_DBT_TARGET") or "development"
+def _load_selection_manifest(*, dbt_project_dir: Path, path_: str, prepare: bool) -> dict[str, Any]:
+    data = load_orch(orchestration_path(dbt_project_dir=dbt_project_dir, path_=path_))
+    try:
+        return load_orchestration_manifest(
+            dbt_project_dir=dbt_project_dir, orchestration=data, prepare=prepare
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _parse_configured_targets(*, dbt_project_dir: Path, data: dict[str, Any]) -> None:
+    try:
+        if destination_routing_configured(data):
+            load_orchestration_manifest(dbt_project_dir=dbt_project_dir, orchestration=data, prepare=True)
+        else:
+            run_dbt_parse(
+                dbt_project_dir=dbt_project_dir,
+                dbt_profiles_dir=dbt_profiles_dir(dbt_project_dir),
+                dbt_target=default_dbt_target(),
+            )
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _parse_kwargs_csv(value: str) -> dict[str, str]:
+    """Parse ``key=value,key=value`` into a dict; all values stay strings."""
+    parsed: dict[str, str] = {}
+    for item in split_csv(value):
+        if "=" not in item:
+            raise click.ClickException(f"--kwargs entries must be key=value (got '{item}')")
+        key, _, raw = item.partition("=")
+        key = key.strip()
+        if not key:
+            raise click.ClickException("--kwargs entries must have a non-empty key")
+        parsed[key] = raw.strip()
+    return parsed
 
 
 def build_meta_group() -> click.Group:
@@ -95,7 +139,35 @@ def build_meta_group() -> click.Group:
         data = load_orch(target)
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=False)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
+        click.echo(str(target))
+
+    @meta.command("destination")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--model", required=True, help="dbt SQL model name")
+    @click.option(
+        "--destination", "destinations", required=True, multiple=True,
+        type=click.Choice(["starrocks", "mssql"]), help="Repeat to build on both destinations",
+    )
+    @click.option("--prepare/--no-prepare", default=True, show_default=True)
+    @click.option("--parse/--no-parse", default=False, show_default=True)
+    def meta_destination(
+        dbt_project_dir: str, path_: str, model: str, destinations: tuple[str, ...], prepare: bool, parse: bool
+    ) -> None:
+        """Replace the database destinations for one dbt SQL model."""
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        try:
+            set_model_destinations(data=data, model=model, destinations=list(destinations))
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
+        if parse:
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("job")
@@ -123,11 +195,8 @@ def build_meta_group() -> click.Group:
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
 
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
+        manifest = _load_selection_manifest(
+            dbt_project_dir=dbt_project_path, path_=path_, prepare=prepare
         ) if (tag_ or prepare) else None
         selected = select_models(dbt_project_dir=dbt_project_path, manifest=manifest, models_csv=models, tag_=tag_)
         if not selected:
@@ -158,7 +227,7 @@ def build_meta_group() -> click.Group:
                 orch_set_partition(data=data, model=m, partition=job_partitions)
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("job-delete")
@@ -241,7 +310,7 @@ def build_meta_group() -> click.Group:
             raise click.ClickException(f"Job not found: {job_name}")
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("partition")
@@ -270,11 +339,8 @@ def build_meta_group() -> click.Group:
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
 
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
+        manifest = _load_selection_manifest(
+            dbt_project_dir=dbt_project_path, path_=path_, prepare=prepare
         ) if (tag_ or prepare) else None
         selected = select_models(dbt_project_dir=dbt_project_path, manifest=manifest, models_csv=models, tag_=tag_)
         if not selected:
@@ -286,7 +352,7 @@ def build_meta_group() -> click.Group:
             orch_set_partition(data=data, model=m, partition=partition_value)
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("asset-job")
@@ -307,11 +373,8 @@ def build_meta_group() -> click.Group:
         dbt_project_path = resolve_dir_arg(dbt_project_dir)
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
+        manifest = _load_selection_manifest(
+            dbt_project_dir=dbt_project_path, path_=path_, prepare=prepare
         ) if (tag_ or prepare) else None
         selected = select_models(dbt_project_dir=dbt_project_path, manifest=manifest, models_csv=models, tag_=tag_)
         if not selected:
@@ -323,7 +386,7 @@ def build_meta_group() -> click.Group:
             orch_set_asset_job(data=data, model=m, enabled=True)
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("asset-job-delete")
@@ -346,11 +409,8 @@ def build_meta_group() -> click.Group:
         dbt_project_path = resolve_dir_arg(dbt_project_dir)
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
+        manifest = _load_selection_manifest(
+            dbt_project_dir=dbt_project_path, path_=path_, prepare=prepare
         ) if (tag_ or prepare) else None
         selected = select_models(dbt_project_dir=dbt_project_path, manifest=manifest, models_csv=models, tag_=tag_)
         if not selected:
@@ -380,7 +440,7 @@ def build_meta_group() -> click.Group:
             orch_set_asset_job(data=data, model=m, enabled=False)
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("schedule")
@@ -480,11 +540,8 @@ def build_meta_group() -> click.Group:
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
 
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
+        manifest = _load_selection_manifest(
+            dbt_project_dir=dbt_project_path, path_=path_, prepare=prepare
         ) if (tag_ or prepare) else None
         selected = select_models(dbt_project_dir=dbt_project_path, manifest=manifest, models_csv=models, tag_=tag_)
         if not selected:
@@ -519,7 +576,65 @@ def build_meta_group() -> click.Group:
         )
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
+        click.echo(str(target))
+
+    @meta.command("schedule-skip")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", default=None, help="Schedule override name; omit for global rules")
+    @click.option("--days", default=None, help="Comma-separated weekdays (mon..sun)")
+    @click.option(
+        "--time-range", "time_ranges", multiple=True,
+        help="Repeatable HH:MM-HH:MM or mon,tue@HH:MM-HH:MM exclusion",
+    )
+    @click.option("--clear", is_flag=True, help="Remove rules; named overrides resume inheritance")
+    @click.option("--disable", is_flag=True, help="Opt a named schedule out of global skip rules")
+    def meta_schedule_skip(
+        dbt_project_dir: str,
+        path_: str,
+        name: str | None,
+        days: str | None,
+        time_ranges: tuple[str, ...],
+        clear: bool,
+        disable: bool,
+    ) -> None:
+        if days is not None and not days.strip():
+            raise click.ClickException("--days must contain weekdays (mon..sun)")
+        ranges = []
+        for value in time_ranges:
+            weekdays, separator, time_range = value.partition("@")
+            if not separator:
+                time_range = weekdays
+            endpoints = time_range.split("-")
+            if len(endpoints) != 2:
+                raise click.ClickException(
+                    "--time-range must be HH:MM-HH:MM or mon,tue@HH:MM-HH:MM"
+                )
+            window: dict[str, Any] = {"start": endpoints[0], "end": endpoints[1]}
+            if separator:
+                window["days"] = weekdays.split(",")
+            ranges.append(window)
+
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        try:
+            set_schedule_skip(
+                data=data,
+                name=name,
+                days=days.split(",") if days is not None else None,
+                time_ranges=ranges if time_ranges else None,
+                clear=clear,
+                disable=disable,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        save_orchestration_with_validation(
+            target=target, data=data, dbt_project_dir=dbt_project_path, prepare=False,
+        )
         click.echo(str(target))
 
     @meta.group("partition-change")
@@ -610,7 +725,7 @@ def build_meta_group() -> click.Group:
         )
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     def _propagator_impl(
@@ -647,7 +762,7 @@ def build_meta_group() -> click.Group:
         )
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         if parse:
-            run_dbt_parse(dbt_project_dir=dbt_project_path, dbt_profiles_dir=dbt_project_path, dbt_target=_default_dbt_target())
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta_partition_change.command("propagator")
@@ -752,11 +867,7 @@ def build_meta_group() -> click.Group:
             target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare
         )
         if parse:
-            run_dbt_parse(
-                dbt_project_dir=dbt_project_path,
-                dbt_profiles_dir=dbt_project_path,
-                dbt_target=_default_dbt_target(),
-            )
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
         click.echo(str(target))
 
     @meta.command("validate")
@@ -768,31 +879,29 @@ def build_meta_group() -> click.Group:
         if not dbt_project_path.exists():
             raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
 
-        mp = dbt_manifest_path(dbt_project_path)
-        if not mp.exists() and not prepare:
-            raise click.ClickException(
-                f"manifest not found: {mp} (re-run with --prepare to run dbt parse)"
-            )
-
-        manifest = load_dbt_manifest(
-            dbt_project_dir=dbt_project_path,
-            dbt_profiles_dir=dbt_project_path,
-            dbt_target=_default_dbt_target(),
-            prepare=prepare,
-        )
-
         orch_path = resolve_orchestration_path(dbt_project_dir=dbt_project_path, path_=Path(path_))
         orchestration = load_orch(orch_path)
 
         issues = validate_orchestration_structure(orchestration=orchestration)
-        issues.extend(
-            validate_orchestration(
-                manifest=manifest,
-                orchestration=orchestration,
-                require_file_exists=True,
-                orchestration_path=orch_path,
+        if not any(issue.level == "error" for issue in issues):
+            try:
+                manifest = load_orchestration_manifest(
+                    dbt_project_dir=dbt_project_path, orchestration=orchestration, prepare=prepare
+                )
+            except FileNotFoundError as exc:
+                raise click.ClickException(
+                    f"manifest or profile not found: {exc} (re-run with --prepare to run dbt parse)"
+                ) from exc
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            issues.extend(
+                validate_orchestration(
+                    manifest=manifest,
+                    orchestration=orchestration,
+                    require_file_exists=True,
+                    orchestration_path=orch_path,
+                )
             )
-        )
         errors = [i for i in issues if i.level == "error"]
         for issue in issues:
             prefix = "ERROR" if issue.level == "error" else "WARN"
@@ -974,6 +1083,91 @@ def build_meta_group() -> click.Group:
         data = load_orch(target)
         if not delete_ssrs_report(data=data, name=name):
             raise click.ClickException(f"Report not found: {name}")
+        save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
+        click.echo(str(target))
+
+    @meta.command("python-job")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", required=True, help="Python job identifier (unique per project)")
+    @click.option("--model", required=True, help="dbt model whose materialization triggers the job")
+    @click.option("--callable", "callable_", required=True, help="Dotted path, e.g. mypkg.hooks.notify")
+    @click.option("--enabled/--disabled", default=True, show_default=True)
+    @click.option("--group", default="", help=f"Asset group name (default: {PYTHON_JOB_DEFAULT_GROUP})")
+    @click.option("--description", default="", help="Asset description shown in the Dagster UI")
+    @click.option("--resources", default="", help=f"Comma-separated resource keys to expose: {', '.join(sorted(RESOURCE_KEYS))}")
+    @click.option("--kwargs", "kwargs_csv", default="", help="Static keyword arguments as key=value,key=value")
+    @click.option("--prepare/--no-prepare", default=True, show_default=True)
+    @click.option("--parse/--no-parse", default=False, show_default=True)
+    def meta_python_job(
+        dbt_project_dir: str,
+        path_: str,
+        name: str,
+        model: str,
+        callable_: str,
+        enabled: bool,
+        group: str,
+        description: str,
+        resources: str,
+        kwargs_csv: str,
+        prepare: bool,
+        parse: bool,
+    ) -> None:
+        """Run a Python callable after a dbt model materializes."""
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+
+        try:
+            callable_path = validate_callable_path(callable_)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+        resource_keys = split_csv(resources)
+        unknown = sorted(set(resource_keys) - set(RESOURCE_KEYS))
+        if unknown:
+            raise click.ClickException(
+                f"Unknown resource(s) {unknown}; available: {', '.join(sorted(RESOURCE_KEYS))}"
+            )
+
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        set_python_job(
+            data=data,
+            name=name,
+            model=model,
+            callable_=callable_path,
+            enabled=enabled,
+            group=group or None,
+            description=description or None,
+            resources=resource_keys or None,
+            kwargs=_parse_kwargs_csv(kwargs_csv) or None,
+        )
+        save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
+        if parse:
+            _parse_configured_targets(dbt_project_dir=dbt_project_path, data=data)
+        click.echo(str(target))
+
+    @meta.command("python-job-delete")
+    @click.option("--dbt-project-dir", default="./dbt_project", show_default=True)
+    @click.option("--path", "path_", default="dagsterization.yml", show_default=True)
+    @click.option("--name", required=True)
+    @click.option("--prepare/--no-prepare", default=True, show_default=True)
+    def meta_python_job_delete(
+        dbt_project_dir: str,
+        path_: str,
+        name: str,
+        prepare: bool,
+    ) -> None:
+        """Remove a python_jobs entry."""
+        dbt_project_path = resolve_dir_arg(dbt_project_dir)
+        if not dbt_project_path.exists():
+            raise click.ClickException(f"dbt project dir does not exist: {dbt_project_path}")
+
+        target = orchestration_path(dbt_project_dir=dbt_project_path, path_=path_)
+        data = load_orch(target)
+        if not delete_python_job(data=data, name=name):
+            raise click.ClickException(f"Python job not found: {name}")
         save_orchestration_with_validation(target=target, data=data, dbt_project_dir=dbt_project_path, prepare=prepare)
         click.echo(str(target))
 

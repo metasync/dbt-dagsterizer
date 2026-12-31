@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ruamel.yaml import YAML
 
 from .cron import validate_cron_expression
+from .schedule_skip import parse_schedule_skip, skip_policy_to_dict
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,21 @@ class ReplicationEntry:
     write_disposition: str
     partition_column: str | None
     primary_key: str | None = None
+
+
+def _defaults() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "timezone": "UTC",
+        "jobs": {},
+        "asset_jobs": [],
+        "partitions": {},
+        "schedules": {},
+        "partition_change": {"detectors": [], "propagators": []},
+        "replication": {"enabled": False, "entries": []},
+        "ssrs_reports": [],
+        "python_jobs": [],
+    }
 
 
 def _yaml() -> YAML:
@@ -56,32 +73,12 @@ def normalize_timezone(timezone: object, *, default: str = "UTC") -> str:
 def load_or_create(path: Path) -> MutableMapping[str, Any]:
     y = _yaml()
     if not path.exists():
-        return {
-            "version": 1,
-            "timezone": "UTC",
-            "jobs": {},
-            "asset_jobs": [],
-            "partitions": {},
-            "schedules": {},
-            "partition_change": {"detectors": [], "propagators": []},
-            "replication": {"enabled": False, "entries": []},
-            "ssrs_reports": [],
-        }
+        return _defaults()
 
     with path.open("r", encoding="utf-8") as f:
         data = y.load(f)
     if data is None:
-        return {
-            "version": 1,
-            "timezone": "UTC",
-            "jobs": {},
-            "asset_jobs": [],
-            "partitions": {},
-            "schedules": {},
-            "partition_change": {"detectors": [], "propagators": []},
-            "replication": {"enabled": False, "entries": []},
-            "ssrs_reports": [],
-        }
+        return _defaults()
     if not isinstance(data, MutableMapping):
         raise ValueError(f"Orchestration config must be a mapping: {path}")
 
@@ -121,6 +118,9 @@ def load_or_create(path: Path) -> MutableMapping[str, Any]:
     if "ssrs_reports" not in data:
         data["ssrs_reports"] = []
 
+    if "python_jobs" not in data:
+        data["python_jobs"] = []
+
     return data
 
 
@@ -158,6 +158,53 @@ def _ensure_list(parent: MutableMapping[str, Any], key: str) -> list[Any]:
     return value
 
 
+def parse_destination_config(data: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
+    if "dbt_targets" in data:
+        raise ValueError(
+            "dbt_targets is no longer supported in orchestration configuration; "
+            "move target names to DBT_TARGET (StarRocks) and DBT_MSSQL_TARGET (SQL Server) in .env."
+        )
+    destinations = {"starrocks", "mssql"}
+    raw_models = data.get("model_destinations", {})
+    if not isinstance(raw_models, Mapping):
+        raise ValueError("model_destinations must be a mapping")
+    models: dict[str, tuple[str, ...]] = {}
+    for model, selected in raw_models.items():
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model_destinations keys must be non-empty model names")
+        name = model.strip()
+        if name in models:
+            raise ValueError(f"model_destinations contains duplicate model '{name}'")
+        if not isinstance(selected, list) or not selected:
+            raise ValueError(f"model_destinations.{name} must be a non-empty list of destinations")
+        seen: set[str] = set()
+        for destination in selected:
+            if not isinstance(destination, str) or destination not in destinations:
+                raise ValueError(
+                    f"model_destinations.{name} contains unknown destination {destination!r}; expected starrocks|mssql"
+                )
+            if destination in seen:
+                raise ValueError(f"model_destinations.{name} contains duplicate destination '{destination}'")
+            seen.add(destination)
+        models[name] = tuple(selected)
+    return models
+
+
+def set_model_destinations(
+    *, data: MutableMapping[str, Any], model: str, destinations: list[str]
+) -> None:
+    """Replace one model's destinations; never silently deduplicate selections."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty model name")
+    model = model.strip()
+    existing = data.get("model_destinations", {})
+    if not isinstance(existing, Mapping):
+        raise ValueError("model_destinations must be a mapping")
+    candidate = {**data, "model_destinations": {**existing, model: destinations}}
+    models = parse_destination_config(candidate)
+    _ensure_mapping(data, "model_destinations")[model] = list(models[model])
+
+
 @dataclass(frozen=True)
 class OrchestrationIndex:
     partitions_by_model: dict[str, str]  # model -> "daily"|"hourly"|"monthly"|"unpartitioned"
@@ -169,9 +216,11 @@ class OrchestrationIndex:
     timezone: str = "UTC"  # Global schedule execution timezone
     replication_enabled: bool = False
     replication_entries: dict[str, ReplicationEntry] = field(default_factory=dict)  # model_name -> config
+    model_destinations: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def index(data: Mapping[str, Any]) -> OrchestrationIndex:
+    model_destinations = parse_destination_config(data)
     partitions_by_model: dict[str, str] = {}
 
     partitions = data.get("partitions")
@@ -293,6 +342,7 @@ def index(data: Mapping[str, Any]) -> OrchestrationIndex:
         timezone=timezone,
         replication_enabled=replication_enabled,
         replication_entries=replication_entries,
+        model_destinations=model_destinations,
     )
 
 
@@ -304,6 +354,58 @@ def set_timezone(*, data: MutableMapping[str, Any], timezone: str) -> None:
         timezone: IANA timezone name (e.g. 'UTC', 'Asia/Shanghai')
     """
     data["timezone"] = normalize_timezone(timezone, default="UTC")
+
+
+def set_schedule_skip(
+    *,
+    data: MutableMapping[str, Any],
+    name: str | None = None,
+    days: list[str] | None = None,
+    time_ranges: list[dict[str, Any]] | None = None,
+    clear: bool = False,
+    disable: bool = False,
+) -> None:
+    has_rules = days is not None or time_ranges is not None
+    if sum((has_rules, clear, disable)) != 1:
+        raise ValueError("provide skip rules, --clear, or --disable, but not more than one")
+    if name is not None:
+        name = name.strip()
+        if not name:
+            raise ValueError("schedule name must be non-empty")
+    if disable and name is None:
+        raise ValueError("--disable requires --name")
+
+    existing = data.get("schedule_skip", {})
+    if not isinstance(existing, Mapping):
+        raise ValueError("schedule_skip must be a mapping")
+    config = dict(existing)
+    if name is None:
+        config.pop("days", None)
+        config.pop("time_ranges", None)
+        if has_rules:
+            raw_policy = {"days": days or [], "time_ranges": time_ranges or []}
+            config.update(skip_policy_to_dict(parse_schedule_skip(raw_policy).default))
+    else:
+        raw_overrides = config.get("overrides", {})
+        if not isinstance(raw_overrides, Mapping):
+            raise ValueError("schedule_skip.overrides must be a mapping")
+        overrides = dict(raw_overrides)
+        if clear:
+            overrides.pop(name, None)
+        elif disable:
+            overrides[name] = {}
+        else:
+            raw_policy = {"days": days or [], "time_ranges": time_ranges or []}
+            overrides[name] = skip_policy_to_dict(parse_schedule_skip(raw_policy).default)
+        if overrides:
+            config["overrides"] = overrides
+        else:
+            config.pop("overrides", None)
+    parse_schedule_skip(config)
+    if config:
+        data["schedule_skip"] = config
+    else:
+        data.pop("schedule_skip", None)
 
 
 def set_daily_config(
@@ -746,6 +848,103 @@ def delete_ssrs_report(*, data: MutableMapping[str, Any], name: str) -> bool:
     if len(reports_filtered) == len(reports):
         return False
     data["ssrs_reports"] = reports_filtered
+    return True
+
+
+PYTHON_JOB_DEFAULT_GROUP = "python_jobs"
+
+
+def python_job_asset_name(name: str) -> str:
+    """Asset-key-safe form of a python job name."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", name.strip())
+
+
+def python_job_job_name(name: str) -> str:
+    """Dagster job name generated for a python job entry.
+
+    The ``_job`` suffix keeps it distinct from the asset key and from Dagster's
+    implicit ``__ASSET_JOB``.
+    """
+    return f"{python_job_asset_name(name)}_job"
+
+
+def validate_callable_path(value: str) -> str:
+    """Return a normalized dotted import path, raising when it is not importable-shaped.
+
+    A callable path must be at least two dot-separated Python identifiers, e.g.
+    ``mypackage.hooks.notify``.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        raise ValueError("callable must be a non-empty dotted path, e.g. 'mypackage.hooks.notify'")
+    parts = raw.split(".")
+    if len(parts) < 2:
+        raise ValueError(f"callable '{raw}' must be a dotted path including a module, e.g. 'mypackage.hooks.notify'")
+    for part in parts:
+        if not part.isidentifier():
+            raise ValueError(f"callable '{raw}' contains an invalid path segment '{part}'")
+    return raw
+
+
+def set_python_job(
+    *,
+    data: MutableMapping[str, Any],
+    name: str,
+    model: str,
+    callable_: str,
+    enabled: bool = True,
+    group: str | None = None,
+    description: str | None = None,
+    resources: list[str] | None = None,
+    kwargs: Mapping[str, Any] | None = None,
+) -> None:
+    """Add or replace a ``python_jobs`` entry keyed by ``name``."""
+    name = name.strip()
+    if not name:
+        raise ValueError("python job name must be non-empty")
+    model = model.strip()
+    if not model:
+        raise ValueError("python job model must be non-empty")
+    callable_path = validate_callable_path(callable_)
+
+    entry: dict[str, Any] = {
+        "name": name,
+        "model": model,
+        "callable": callable_path,
+        "enabled": bool(enabled),
+    }
+    if group is not None and group.strip():
+        entry["group"] = group.strip()
+    if description is not None and description.strip():
+        entry["description"] = description.strip()
+    if resources:
+        entry["resources"] = sorted({r.strip() for r in resources if r and r.strip()})
+    if kwargs:
+        entry["kwargs"] = dict(kwargs)
+
+    jobs = _ensure_list(data, "python_jobs")
+
+    kept: list[Any] = []
+    for job in jobs:
+        if isinstance(job, Mapping) and job.get("name") == name:
+            continue
+        kept.append(job)
+
+    kept.append(entry)
+    data["python_jobs"] = kept
+
+
+def delete_python_job(*, data: MutableMapping[str, Any], name: str) -> bool:
+    name = name.strip()
+    if not name:
+        return False
+    jobs = data.get("python_jobs")
+    if not isinstance(jobs, list):
+        return False
+    kept = [j for j in jobs if not (isinstance(j, Mapping) and j.get("name") == name)]
+    if len(kept) == len(jobs):
+        return False
+    data["python_jobs"] = kept
     return True
 
 
